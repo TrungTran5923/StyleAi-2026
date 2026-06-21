@@ -1,5 +1,5 @@
 // StyleAI – Vercel Serverless Function (chạy ở US, tránh lỗi "location not supported")
-// Đặt file này tại: api/tryon.js  -> endpoint sẽ là  https://<project>.vercel.app/api/tryon
+// Đặt tại: api/tryon.js  -> endpoint: https://<project>.vercel.app/api/tryon
 import crypto from "node:crypto";
 
 const GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"; // Nano Banana
@@ -15,10 +15,10 @@ export default async function handler(req, res) {
 
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body) : (req.body || {});
-    const { image, mimeType = "image/jpeg", style = "minimalist", height = "", weight = "", budget = "" } = body;
+    const { image, mimeType = "image/jpeg", style = "minimalist", height = "", weight = "" } = body;
     if (!image) return res.status(400).json({ error: "Thiếu ảnh." });
 
-    // 1) May lại outfit
+    // 1) May lại outfit lên ảnh người dùng
     const genPrompt =
       `Re-dress the person in this photo with a complete, fashionable ${style} outfit ` +
       `that flatters their body (height ${height}cm, weight ${weight}kg). ` +
@@ -27,32 +27,36 @@ export default async function handler(req, res) {
     const generatedB64 = await geminiEditImage(process.env.GEMINI_API_KEY, image, mimeType, genPrompt);
     if (!generatedB64) return res.status(502).json({ error: "AI chưa tạo được ảnh, thử lại." });
 
-    // 2) Mô tả outfit -> từ khóa
+    // 2) Mô tả outfit -> từ khóa (kèm cụm tiếng Anh để tạo ảnh sản phẩm)
     const describePrompt =
       `You are a Vietnamese fashion shopping assistant. Look at this outfit image and list the main ` +
-      `clothing & accessory items. For each, give a short Vietnamese Shopee search keyword. ` +
-      `Return ONLY valid JSON array, max 4 items, format: [{"item":"tên món","keyword":"từ khóa shopee"}] . No markdown.`;
+      `clothing & accessory items (max 4). For each item return: "item" (Vietnamese name), ` +
+      `"keyword" (Vietnamese Shopee search keyword), "en" (short English description for an image, e.g. "beige oversized blazer"). ` +
+      `Return ONLY a valid JSON array, no markdown. Format: [{"item":"...","keyword":"...","en":"..."}]`;
     let items = await geminiDescribe(process.env.GEMINI_API_KEY, generatedB64, "image/png", describePrompt);
-    if (!Array.isArray(items) || !items.length) items = [{ item: style, keyword: style + " thời trang" }];
+    if (!Array.isArray(items) || !items.length) items = [{ item: style, keyword: style + " thời trang", en: style + " fashion" }];
     items = items.slice(0, 4);
 
-    // 3) Shopee
-    const products = [];
-    for (const it of items) {
+    // 3) Gemini tạo ảnh sản phẩm chuẩn cho từng món (song song)
+    await Promise.all(items.map(async (it) => {
       try {
-        const found = await shopeeSearch(process.env.SHOPEE_APP_ID, process.env.SHOPEE_SECRET, it.keyword);
-        if (found) products.push({ ...found, item: it.item, keyword: it.keyword });
-      } catch (e) { /* skip */ }
-    }
+        const prompt =
+          `Professional e-commerce product photo of ${it.en || it.keyword || it.item}, ` +
+          `a single clothing/accessory item only, isolated on a plain pure white background, ` +
+          `centered, studio lighting, high detail, no person, no text, no watermark.`;
+        const b64 = await geminiTextToImage(process.env.GEMINI_API_KEY, prompt);
+        if (b64) it.image = `data:image/png;base64,${b64}`;
+      } catch (e) { /* món lỗi ảnh vẫn giữ nút mua */ }
+    }));
 
-    return res.status(200).json({ image: `data:image/png;base64,${generatedB64}`, items, products });
+    return res.status(200).json({ image: `data:image/png;base64,${generatedB64}`, items });
   } catch (err) {
     return res.status(500).json({ error: String(err && err.message ? err.message : err) });
   }
 }
 
+// Sửa ảnh: ảnh đầu vào + prompt -> ảnh mới
 async function geminiEditImage(apiKey, base64Image, mimeType, prompt) {
-  const url = `${GEMINI_BASE}/${GEMINI_IMAGE_MODEL}:generateContent?key=${apiKey}`;
   const payload = {
     contents: [{ role: "user", parts: [
       { inline_data: { mime_type: mimeType, data: stripDataUrl(base64Image) } },
@@ -60,6 +64,20 @@ async function geminiEditImage(apiKey, base64Image, mimeType, prompt) {
     ] }],
     generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
   };
+  return await callGeminiImage(apiKey, payload);
+}
+
+// Tạo ảnh từ văn bản (ảnh sản phẩm)
+async function geminiTextToImage(apiKey, prompt) {
+  const payload = {
+    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
+  };
+  return await callGeminiImage(apiKey, payload);
+}
+
+async function callGeminiImage(apiKey, payload) {
+  const url = `${GEMINI_BASE}/${GEMINI_IMAGE_MODEL}:generateContent?key=${apiKey}`;
   const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
   const data = await r.json();
   if (data && data.error) throw new Error("Gemini: " + (data.error.message || JSON.stringify(data.error)));
@@ -88,23 +106,4 @@ async function geminiDescribe(apiKey, base64Image, mimeType, prompt) {
   try { return JSON.parse(text); } catch (e) { return null; }
 }
 
-async function shopeeSearch(appId, secret, keyword) {
-  if (!appId || !secret) return null;
-  const endpoint = "https://open-api.affiliate.shopee.vn/graphql";
-  const query = `{ productOfferV2(keyword:"${escapeGql(keyword)}", limit:1, sortType:2) { nodes { productName priceMin imageUrl offerLink productLink ratingStar } } }`;
-  const payload = JSON.stringify({ query });
-  const timestamp = Math.floor(Date.now() / 1000);
-  const signature = crypto.createHash("sha256").update(appId + timestamp + payload + secret).digest("hex");
-  const r = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `SHA256 Credential=${appId}, Timestamp=${timestamp}, Signature=${signature}` },
-    body: payload,
-  });
-  const data = await r.json();
-  const node = data && data.data && data.data.productOfferV2 && data.data.productOfferV2.nodes && data.data.productOfferV2.nodes[0];
-  if (!node) return null;
-  return { name: node.productName, price: node.priceMin, image: node.imageUrl, link: node.offerLink || node.productLink, rating: node.ratingStar };
-}
-
 function stripDataUrl(s) { return String(s).replace(/^data:[^;]+;base64,/, ""); }
-function escapeGql(s) { return String(s).replace(/"/g, '\\"'); }
